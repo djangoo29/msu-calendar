@@ -3,7 +3,10 @@ from bs4 import BeautifulSoup
 import re
 from datetime import datetime, timedelta
 import uuid
-from flask import Flask, request, Response, render_template_string
+import hashlib
+import time
+import threading
+from flask import Flask, request, Response, render_template_string, jsonify
 import os
 
 app = Flask(__name__)
@@ -236,6 +239,72 @@ class TimetableParser:
         return "09:00", "10:30"
 
 
+def subject_id(subject):
+    normalized = " ".join((subject or "").split())
+    return hashlib.sha1(normalized.encode("utf-8")).hexdigest()[:10]
+
+
+CACHE_TTL_SECONDS = 15 * 60
+_schedule_cache = {}
+_cache_lock = threading.Lock()
+_key_locks = {}
+_key_locks_guard = threading.Lock()
+
+
+def _get_key_lock(key):
+    with _key_locks_guard:
+        return _key_locks.setdefault(key, threading.Lock())
+
+
+def get_schedule_cached(faculty, course):
+    key = (faculty, course)
+
+    def cached():
+        with _cache_lock:
+            entry = _schedule_cache.get(key)
+            if entry and time.time() - entry["ts"] < CACHE_TTL_SECONDS:
+                return entry["schedule"], entry["meta"]
+            return None
+
+    hit = cached()
+    if hit is not None:
+        return hit
+
+    with _get_key_lock(key):
+        hit = cached()
+        if hit is not None:
+            return hit
+
+        parser = TimetableParser(HARD_CODED_USER, HARD_CODED_PASS)
+        if not parser.login():
+            return None, None
+
+        schedule, meta = parser.get_schedule(faculty, course)
+        if schedule:
+            with _cache_lock:
+                _schedule_cache[key] = {
+                    "ts": time.time(),
+                    "schedule": schedule,
+                    "meta": meta,
+                }
+        return schedule, meta
+
+
+def collect_subjects(schedule):
+    counts = {}
+    for lesson in schedule:
+        name = (lesson.get("subject") or "").strip()
+        if name:
+            counts[name] = counts.get(name, 0) + 1
+
+    subjects = [
+        {"id": subject_id(name), "name": name, "count": count}
+        for name, count in counts.items()
+    ]
+    subjects.sort(key=lambda item: item["name"].casefold())
+    return subjects
+
+
 def generate_ics(schedule, faculty_name="", course_name=""):
     now = datetime.utcnow().strftime("%Y%m%dT%H%M%SZ")
 
@@ -317,6 +386,7 @@ select{width:100%;padding:12px;background:rgba(255,255,255,.08);border:1px solid
 select option{background:#1a1a3e;color:#fff}
 button{width:100%;margin-top:18px;padding:14px;border:none;border-radius:10px;font-size:15px;font-weight:600;cursor:pointer;background:linear-gradient(135deg,#667eea,#764ba2);color:#fff}
 button:hover{opacity:.9}
+button:disabled{opacity:.45;cursor:not-allowed}
 .result{margin-top:20px;padding:18px;background:rgba(255,255,255,.05);border-radius:12px;border:1px solid rgba(255,255,255,.1);display:none}
 .result h3{font-size:14px;color:#667eea;margin-bottom:10px}
 .url-box{background:rgba(0,0,0,.3);padding:12px;border-radius:8px;word-break:break-all;font-family:monospace;font-size:12px;color:#38ef7d;margin-bottom:10px}
@@ -327,6 +397,20 @@ button:hover{opacity:.9}
 .msg{margin-top:12px;padding:12px;border-radius:8px;font-size:13px}
 .msg-ok{background:rgba(56,239,125,.1);border:1px solid rgba(56,239,125,.3);color:#38ef7d}
 .msg-err{background:rgba(239,68,68,.1);border:1px solid rgba(239,68,68,.3);color:#fca5a5}
+.subj-head{display:flex;align-items:center;justify-content:space-between;margin-top:14px;margin-bottom:6px}
+.subj-head label{margin:0}
+.subj-tools{display:flex;gap:6px}
+.mini-btn{width:auto;margin:0;padding:4px 9px;background:transparent;border:1px solid rgba(255,255,255,.18);border-radius:6px;color:#b0b0d0;font-size:12px;font-weight:500}
+.mini-btn:hover{background:rgba(255,255,255,.08);opacity:1}
+.subj-list{display:flex;flex-direction:column;gap:2px;max-height:320px;overflow-y:auto;padding:8px 10px;background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.1);border-radius:10px}
+.subj-item{display:flex;align-items:flex-start;gap:10px;margin:0;padding:6px 2px;font-size:13px;color:#e0e0e0;cursor:pointer;line-height:1.35}
+.subj-item:hover{color:#fff}
+.subj-item input{width:16px;height:16px;margin:1px 0 0;flex-shrink:0;accent-color:#667eea;cursor:pointer}
+.subj-count{color:#9a9abf;font-size:11px;margin-left:auto;white-space:nowrap;padding-top:1px}
+.subj-status{font-size:12px;color:#9a9abf;padding:2px 0 8px}
+.subj-status.err{color:#fca5a5}
+.retry-btn{display:none;width:auto;margin:0 0 8px;padding:6px 12px;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.18);border-radius:8px;color:#e0e0e0;font-size:12px;font-weight:500}
+.retry-btn:hover{background:rgba(255,255,255,.15);opacity:1}
 </style>
 </head>
 <body>
@@ -350,7 +434,20 @@ button:hover{opacity:.9}
 {% endfor %}
 </select>
 
-<button onclick="gen()">Получить ссылку</button>
+<div id="subjBlock" style="display:none">
+<div class="subj-head">
+<label>Отслеживаемые дисциплины</label>
+<div class="subj-tools">
+<button type="button" class="mini-btn" onclick="selectAll(true)">Все</button>
+<button type="button" class="mini-btn" onclick="selectAll(false)">Ничего</button>
+</div>
+</div>
+<div class="subj-status" id="subjStatus"></div>
+<button type="button" class="retry-btn" id="retryBtn" onclick="loadSubjects()">Повторить загрузку</button>
+<div class="subj-list" id="subjList" style="display:none"></div>
+</div>
+
+<button id="genBtn" onclick="gen()" disabled>Получить ссылку</button>
 
 <div class="result" id="res">
 <h3>Ссылка для календаря:</h3>
@@ -363,24 +460,162 @@ button:hover{opacity:.9}
 3. Вставьте ссылку в поле «URL»<br><br>
 <b>Google Calendar / Mi Calendar:</b><br>
 1. Откройте <a href="https://calendar.google.com" target="_blank">calendar.google.com</a> в браузере<br>
-2. Слева нажмите «+» → «СbindParam из URL»<br>
+2. Слева нажмите «+» → «Добавить по URL»<br>
 3. Вставьте ссылку<br><br>
-Расписание обновляется <b>автоматически</b> при каждом запросе.
+Расписание обновляется <b>автоматически</b> при каждом запросе.<br><br>
+Если вы измените набор отслеживаемых дисциплин, получите новую ссылку и замените старую в календаре.
 </div>
 </div>
 </div>
 </div>
 <script>
+var facEl = document.getElementById('fac');
+var crsEl = document.getElementById('crs');
+var subjBlock = document.getElementById('subjBlock');
+var subjList = document.getElementById('subjList');
+var subjStatus = document.getElementById('subjStatus');
+var retryBtn = document.getElementById('retryBtn');
+var genBtn = document.getElementById('genBtn');
+var resEl = document.getElementById('res');
+var subjects = [];
+var loading = false;
+var requestSeq = 0;
+
+facEl.addEventListener('change', onSelectionChange);
+crsEl.addEventListener('change', onSelectionChange);
+
+function onSelectionChange(){
+  requestSeq++;
+  hideResult();
+  subjects = [];
+  subjList.innerHTML = '';
+  subjList.style.display = 'none';
+  retryBtn.style.display = 'none';
+  genBtn.disabled = true;
+  loading = false;
+  var f = facEl.value, c = crsEl.value;
+  if(!f || !c){
+    subjBlock.style.display = 'none';
+    subjStatus.textContent = '';
+    subjStatus.className = 'subj-status';
+    return;
+  }
+  loadSubjects();
+}
+
+function loadSubjects(){
+  var f = facEl.value, c = crsEl.value;
+  if(!f || !c) return;
+  var seq = ++requestSeq;
+  loading = true;
+  subjects = [];
+  subjList.innerHTML = '';
+  subjList.style.display = 'none';
+  retryBtn.style.display = 'none';
+  genBtn.disabled = true;
+  hideResult();
+  subjBlock.style.display = 'block';
+  subjStatus.className = 'subj-status';
+  subjStatus.textContent = 'Загружаем список дисциплин… Это может занять до минуты.';
+
+  fetch('/api/subjects/' + encodeURIComponent(f) + '/' + encodeURIComponent(c))
+    .then(function(res){
+      return res.json().catch(function(){ return {}; }).then(function(data){
+        if(!res.ok) throw new Error(data.error || 'Ошибка загрузки дисциплин');
+        return data;
+      });
+    })
+    .then(function(data){
+      if(seq !== requestSeq) return;
+      loading = false;
+      subjects = data.subjects || [];
+      renderSubjects();
+    })
+    .catch(function(err){
+      if(seq !== requestSeq) return;
+      loading = false;
+      subjStatus.className = 'subj-status err';
+      subjStatus.textContent = (err && err.message ? err.message : 'Не удалось загрузить дисциплины') + '. Попробуйте ещё раз.';
+      retryBtn.style.display = 'inline-block';
+    });
+}
+
+function renderSubjects(){
+  subjList.innerHTML = '';
+  if(!subjects.length){
+    subjStatus.className = 'subj-status err';
+    subjStatus.textContent = 'Для выбранного факультета и курса занятия не найдены.';
+    retryBtn.style.display = 'inline-block';
+    genBtn.disabled = true;
+    return;
+  }
+  subjects.forEach(function(s){
+    var label = document.createElement('label');
+    label.className = 'subj-item';
+    var cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.checked = true;
+    cb.value = s.id;
+    cb.addEventListener('change', function(){ hideResult(); updateStatus(); });
+    var name = document.createElement('span');
+    name.textContent = s.name;
+    var cnt = document.createElement('span');
+    cnt.className = 'subj-count';
+    cnt.textContent = s.count + ' зан.';
+    label.appendChild(cb);
+    label.appendChild(name);
+    label.appendChild(cnt);
+    subjList.appendChild(label);
+  });
+  subjList.style.display = 'flex';
+  genBtn.disabled = false;
+  updateStatus();
+}
+
+function getSelected(){
+  var boxes = subjList.querySelectorAll('input[type=checkbox]');
+  var ids = [];
+  for(var i = 0; i < boxes.length; i++){
+    if(boxes[i].checked) ids.push(boxes[i].value);
+  }
+  return ids;
+}
+
+function updateStatus(){
+  var ids = getSelected();
+  subjStatus.className = 'subj-status';
+  subjStatus.textContent = 'Отмечено: ' + ids.length + ' из ' + subjects.length + '. В календарь попадут только отмеченные дисциплины.';
+}
+
+function selectAll(checked){
+  var boxes = subjList.querySelectorAll('input[type=checkbox]');
+  for(var i = 0; i < boxes.length; i++) boxes[i].checked = checked;
+  hideResult();
+  updateStatus();
+}
+
+function hideResult(){
+  resEl.style.display = 'none';
+}
+
 function gen(){
-var f=document.getElementById('fac').value,c=document.getElementById('crs').value;
-if(!f||!c){alert('Выберите факультет и курс');return}
-var u=location.origin+'/ics/'+f+'/'+c+'.ics';
-document.getElementById('url').textContent=u;
-document.getElementById('res').style.display='block';
+  if(loading){ alert('Подождите, дисциплины ещё загружаются'); return; }
+  var f = facEl.value, c = crsEl.value;
+  if(!f || !c){ alert('Выберите факультет и курс'); return; }
+  if(!subjects.length){ alert('Сначала дождитесь загрузки списка дисциплин'); return; }
+  var ids = getSelected();
+  if(!ids.length){ alert('Отметьте хотя бы одну дисциплину'); return; }
+  var u = location.origin + '/ics/' + encodeURIComponent(f) + '/' + encodeURIComponent(c) + '.ics';
+  if(ids.length < subjects.length){
+    u += '?subjects=' + encodeURIComponent(ids.join(','));
+  }
+  document.getElementById('url').textContent = u;
+  resEl.style.display = 'block';
+  resEl.scrollIntoView({behavior: 'smooth', block: 'nearest'});
 }
 function copy(){
-navigator.clipboard.writeText(document.getElementById('url').textContent);
-alert('Скопировано!');
+  navigator.clipboard.writeText(document.getElementById('url').textContent);
+  alert('Скопировано!');
 }
 </script>
 </body>
@@ -393,13 +628,32 @@ def index():
     return render_template_string(PAGE_HTML, faculties=FACULTIES, courses=COURSES)
 
 
+@app.route("/api/subjects/<faculty>/<course>")
+def api_subjects(faculty, course):
+    if faculty not in FACULTIES or course not in COURSES:
+        return jsonify({"error": "Неизвестный факультет или курс"}), 404
+
+    schedule, meta = get_schedule_cached(faculty, course)
+    if schedule is None:
+        return jsonify({"error": "Не удалось войти в систему университета"}), 401
+
+    return jsonify({"subjects": collect_subjects(schedule)})
+
+
 @app.route("/ics/<faculty>/<course>.ics")
 def ics_feed(faculty, course):
-    parser = TimetableParser(HARD_CODED_USER, HARD_CODED_PASS)
-    if not parser.login():
+    schedule, meta = get_schedule_cached(faculty, course)
+    if schedule is None:
         return Response("Authentication failed", status=401)
 
-    schedule, meta = parser.get_schedule(faculty, course)
+    selected_raw = request.args.get("subjects", "")
+    selected = {part.strip() for part in selected_raw.split(",") if part.strip()}
+    if selected:
+        schedule = [
+            lesson
+            for lesson in schedule
+            if subject_id(lesson.get("subject", "")) in selected
+        ]
 
     faculty_name = FACULTIES.get(faculty, faculty)
     course_name = COURSES.get(course, course)
@@ -409,7 +663,7 @@ def ics_feed(faculty, course):
 
     return Response(
         ics_bytes,
-        mimetype="text/calendar; charset=utf-8",
+        content_type="text/calendar; charset=utf-8",
         headers={"Content-Disposition": f'inline; filename="msu_{faculty}_{course}.ics"'},
     )
 

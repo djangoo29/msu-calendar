@@ -55,7 +55,7 @@ https://msu-calendar.onrender.com
 2. Вставь ссылку в поле URL
 
 **Google Calendar:**
-1. calendar.google.com → «+» слева → «СbindParam из URL»
+1. calendar.google.com → «+» слева → «Добавить по URL»
 2. Вставь ссылку
 
 ---
